@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>micro:bit + MPU6050 + Soil Moisture – Bluetooth</title>
+  <style>
+    body { font-family: Arial, sans-serif; margin: 2em; background: #f9f9f9; }
+    h1 { color: #2c3e50; }
+    button { font-size: 1.2em; padding: 0.6em 1.2em; margin: 0.5em; cursor: pointer; }
+    #status { font-size: 1.4em; font-weight: bold; margin: 1.5em 0; padding: 0.8em; border-radius: 6px; }
+    .connected { background: #d4edda; color: #155724; }
+    .disconnected { background: #f8d7da; color: #721c24; }
+    .connecting { background: #fff3cd; color: #856404; }
+    #data .row { margin: 0.7em 0; }
+    .label { display: inline-block; width: 140px; font-weight: bold; }
+    .value { font-family: monospace; background: #f0f0f0; padding: 5px 10px; border-radius: 5px; min-width: 80px; text-align: right; display: inline-block; }
+    #warning {
+      margin: 1.5em 0; padding: 1em; background: #ffdddd; border: 2px solid red; border-radius: 6px;
+      font-weight: bold; text-align: center; display: none;
+    }
+    .flashing { animation: blink 0.6s infinite; }
+    @keyframes blink { 50% { opacity: 0.4; } }
+    .angle-row { font-size: 1.3em; margin: 1em 0; }
+    h2 { margin-top: 2em; color: #444; }
+    #moistureRow.wet   { color: #006400; font-weight: bold; }
+    #moistureRow.medium { color: #8b4513; }
+    #moistureRow.dry   { color: #8b0000; font-weight: bold; }
+    #log {
+      margin-top: 2em; padding: 1em; background: #eee; border: 1px solid #ccc;
+      max-height: 200px; overflow-y: auto; font-family: monospace; font-size: 0.9em;
+    }
+  </style>
+</head>
+<body>
+  <h1>micro:bit + MPU6050 + Soil Moisture (Bluetooth)</h1>
+
+  <button id="connectBtn">Connect to micro:bit</button>
+  <button id="disconnectBtn" disabled>Disconnect</button>
+  <button id="resetAngleBtn" disabled>Reset Angles</button>
+
+  <div id="status" class="disconnected">Not connected</div>
+
+  <div id="data">
+    <h2>Accelerometer (g)</h2>
+    <div class="row"><span class="label">X:</span> <span id="ax" class="value">---</span></div>
+    <div class="row"><span class="label">Y:</span> <span id="ay" class="value">---</span></div>
+    <div class="row"><span class="label">Z:</span> <span id="az" class="value">---</span></div>
+
+    <h2>Gyroscope (°/s)</h2>
+    <div class="row"><span class="label">X:</span> <span id="gx" class="value">---</span></div>
+    <div class="row"><span class="label">Y:</span> <span id="gy" class="value">---</span></div>
+    <div class="row"><span class="label">Z:</span> <span id="gz" class="value">---</span></div>
+
+    <h2>Temperature</h2>
+    <div class="row"><span class="label">°C:</span> <span id="temp" class="value">---</span></div>
+
+    <h2>Soil Moisture</h2>
+    <div class="row" id="moistureRow"><span class="label">%:</span> <span id="moisture" class="value">--- %</span></div>
+
+    <h2>Vibration Frequency (X-axis)</h2>
+    <div class="row"><span class="label">Estimate:</span> <span id="freq" class="value">--- Hz</span></div>
+
+    <h2>Orientation (Complementary Filter)</h2>
+    <div class="angle-row"><span class="label">Roll:</span> <span id="roll" class="value">--- °</span></div>
+    <div class="angle-row"><span class="label">Pitch:</span> <span id="pitch" class="value">--- °</span></div>
+  </div>
+
+  <div id="warning">⚠️ Vibration above 1 Hz detected!</div>
+
+  <div id="log">Connection log / raw data will appear here...</div>
+
+  <script>
+    const UART_SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    const UART_TX_UUID      = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
+
+    let device;
+    let server;
+    let service;
+    let txChar;
+    let pollingTimer;
+
+    const connectBtn    = document.getElementById('connectBtn');
+    const disconnectBtn = document.getElementById('disconnectBtn');
+    const resetBtn      = document.getElementById('resetAngleBtn');
+    const statusDiv     = document.getElementById('status');
+    const warningDiv    = document.getElementById('warning');
+    const logDiv        = document.getElementById('log');
+    const moistureRow   = document.getElementById('moistureRow');
+
+    // DOM spans
+    const axSpan     = document.getElementById('ax');
+    const aySpan     = document.getElementById('ay');
+    const azSpan     = document.getElementById('az');
+    const gxSpan     = document.getElementById('gx');
+    const gySpan     = document.getElementById('gy');
+    const gzSpan     = document.getElementById('gz');
+    const tempSpan   = document.getElementById('temp');
+    const moistureSpan = document.getElementById('moisture');
+    const freqSpan   = document.getElementById('freq');
+    const rollSpan   = document.getElementById('roll');
+    const pitchSpan  = document.getElementById('pitch');
+
+    // Vibration buffer
+    const MAX_BUFFER = 10;
+    let xBuffer = [];
+
+    // Complementary filter state
+    let roll = 0, pitch = 0;
+    let lastTime = null;
+
+    function log(msg) {
+      logDiv.textContent += msg + '\n';
+      logDiv.scrollTop = logDiv.scrollHeight;
+    }
+
+    function resetAngles(ax, ay, az) {
+      if (isNaN(ax) || isNaN(ay) || isNaN(az)) return;
+      roll  = Math.atan2(ay, az) * 180 / Math.PI;
+      pitch = Math.atan2(-ax, Math.sqrt(ay*ay + az*az)) * 180 / Math.PI;
+      rollSpan.textContent  = roll.toFixed(1)  + ' °';
+      pitchSpan.textContent = pitch.toFixed(1) + ' °';
+    }
+
+    connectBtn.onclick = async () => {
+      try {
+        statusDiv.textContent = 'Scanning for micro:bit...';
+        statusDiv.className = 'connecting';
+
+        device = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: 'BBC micro:bit' }],
+          optionalServices: [UART_SERVICE_UUID]
+        });
+
+        log(`Selected: ${device.name}`);
+        statusDiv.textContent = 'Connecting...';
+        server = await device.gatt.connect();
+
+        service = await server.getPrimaryService(UART_SERVICE_UUID);
+        txChar  = await service.getCharacteristic(UART_TX_UUID);
+
+        log('Connected to UART TX characteristic');
+        statusDiv.textContent = 'Connected – polling data';
+        statusDiv.className = 'connected';
+
+        connectBtn.disabled = true;
+        disconnectBtn.disabled = false;
+        resetBtn.disabled = false;
+
+        lastTime = null;
+        roll = pitch = 0;
+        xBuffer = [];
+
+        // Start polling every 200 ms
+        pollingTimer = setInterval(pollData, 200);
+      } catch (err) {
+        log('Connect failed: ' + err.message);
+        statusDiv.textContent = 'Connection failed: ' + err.message;
+        statusDiv.className = 'disconnected';
+      }
+    };
+
+    disconnectBtn.onclick = () => {
+      clearInterval(pollingTimer);
+      if (device?.gatt?.connected) device.gatt.disconnect();
+      connectBtn.disabled = false;
+      disconnectBtn.disabled = true;
+      resetBtn.disabled = true;
+      statusDiv.textContent = 'Disconnected';
+      statusDiv.className = 'disconnected';
+      warningDiv.style.display = 'none';
+      warningDiv.classList.remove('flashing');
+      log('Disconnected');
+    };
+
+    resetBtn.onclick = () => {
+      const ax = parseFloat(axSpan.textContent);
+      const ay = parseFloat(aySpan.textContent);
+      const az = parseFloat(azSpan.textContent);
+      resetAngles(ax, ay, az);
+    };
+
+    async function pollData() {
+      if (!txChar) return;
+      try {
+        const value = await txChar.readValue();
+        const decoder = new TextDecoder();
+        const line = decoder.decode(value).trim();
+        if (line) {
+          log('Received: ' + line);
+          parseAndDisplay(line);
+        }
+      } catch (err) {
+        log('Poll error: ' + err.message);
+        statusDiv.textContent = 'Poll error: ' + err.message;
+        statusDiv.className = 'disconnected';
+      }
+    }
+
+    function parseAndDisplay(line) {
+      const parts = line.split(',');
+      if (parts.length !== 8) {
+        log('Invalid line – expected 8 values');
+        return;
+      }
+
+      const [ax, ay, az, temp, gx, gy, gz, moisture] = parts.map(Number);
+
+      if ([ax, ay, az, temp, gx, gy, gz, moisture].some(isNaN)) {
+        log('Parse error – invalid number');
+        return;
+      }
+
+      axSpan.textContent = ax.toFixed(3);
+      aySpan.textContent = ay.toFixed(3);
+      azSpan.textContent = az.toFixed(3);
+      tempSpan.textContent = temp.toFixed(1);
+      gxSpan.textContent = gx.toFixed(3);
+      gySpan.textContent = gy.toFixed(3);
+      gzSpan.textContent = gz.toFixed(3);
+      moistureSpan.textContent = moisture.toFixed(1) + ' %';
+
+      // Soil moisture color
+      moistureRow.className = 'row';
+      if (moisture > 70)      moistureRow.classList.add('wet');
+      else if (moisture > 30) moistureRow.classList.add('medium');
+      else                    moistureRow.classList.add('dry');
+
+      // Vibration (zero-crossing on X)
+      xBuffer.push(ax);
+      if (xBuffer.length > MAX_BUFFER) xBuffer.shift();
+
+      if (xBuffer.length === MAX_BUFFER) {
+        const mean = xBuffer.reduce((a,b)=>a+b,0) / MAX_BUFFER;
+        const detrended = xBuffer.map(v => v - mean);
+        let crossings = 0;
+        for (let i = 1; i < detrended.length; i++) {
+          if (detrended[i-1] * detrended[i] < 0) crossings++;
+        }
+        const freq = crossings / 2;
+        freqSpan.textContent = freq.toFixed(2) + ' Hz';
+
+        if (freq > 1.0) {
+          warningDiv.style.display = 'block';
+          warningDiv.classList.add('flashing');
+        } else {
+          warningDiv.style.display = 'none';
+          warningDiv.classList.remove('flashing');
+        }
+      } else {
+        freqSpan.textContent = '--- Hz';
+      }
+
+      // Complementary filter
+      const now = performance.now();
+      if (lastTimestamp !== null) {
+        const dt = (now - lastTimestamp) / 1000;
+
+        const rollRate  = gx;
+        const pitchRate = gy;
+
+        if (!isNaN(ax) && !isNaN(ay) && !isNaN(az)) {
+          const accelRoll  = Math.atan2(ay, az) * 180 / Math.PI;
+          const accelPitch = Math.atan2(-ax, Math.sqrt(ay*ay + az*az)) * 180 / Math.PI;
+
+          const alpha = 0.98;
+          roll  = alpha * (roll  + rollRate  * dt) + (1 - alpha) * accelRoll;
+          pitch = alpha * (pitch + pitchRate * dt) + (1 - alpha) * accelPitch;
+
+          rollSpan.textContent  = roll.toFixed(1)  + ' °';
+          pitchSpan.textContent = pitch.toFixed(1) + ' °';
+        }
+      } else {
+        resetAngles(ax, ay, az);
+      }
+      lastTimestamp = now;
+    }
+  </script>
+</body>
+</html>
